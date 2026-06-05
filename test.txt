@@ -1,0 +1,578 @@
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import networkx as nx
+
+# =========================================================
+# 1) PATHS
+# =========================================================
+DATA_DIR = Path("data")
+
+NETWORK_FILE = DATA_DIR / "Network_Topology.csv"
+PIPELINE_FILE = DATA_DIR / "Pipeline_Segments.csv"
+FACILITY_FILE = DATA_DIR / "Facility_Info.csv"
+PRODUCTION_FILE = DATA_DIR / "Production_Daily.csv"
+WELLTEST_FILE = DATA_DIR / "Well_Tests.csv"
+MAINT_FILE = DATA_DIR / "Equipment_Maintenance_Log.csv"
+FLUID_FILE = DATA_DIR / "Fluid_Analysis.csv"
+
+
+# =========================================================
+# 2) LOAD DATA
+# =========================================================
+def load_data():
+    network = pd.read_csv(NETWORK_FILE)
+    pipeline = pd.read_csv(PIPELINE_FILE)
+    facility = pd.read_csv(FACILITY_FILE)
+
+    production = pd.read_csv(PRODUCTION_FILE, parse_dates=["Date"])
+    welltest = pd.read_csv(WELLTEST_FILE, parse_dates=["Test_Date"])
+    maintenance = pd.read_csv(MAINT_FILE, parse_dates=["Maintenance_Date"])
+    fluid = pd.read_csv(FLUID_FILE, parse_dates=["Sample_Date"])
+
+    return network, pipeline, facility, production, welltest, maintenance, fluid
+
+
+# =========================================================
+# 3) CLEAN COLUMN TYPES / STANDARDIZE IDS
+# =========================================================
+def clean_data(network, pipeline, facility, production, welltest, maintenance, fluid):
+    # strip spaces in column names
+    for df in [network, pipeline, facility, production, welltest, maintenance, fluid]:
+        df.columns = df.columns.str.strip()
+
+    # strip spaces in string values
+    for df in [network, pipeline, facility, production, welltest, maintenance, fluid]:
+        obj_cols = df.select_dtypes(include="object").columns
+        for col in obj_cols:
+            df[col] = df[col].astype(str).str.strip()
+
+    # make sure IDs are uppercase
+    id_cols = [
+        ("network", network, ["Segment_ID", "Upstream_Node_ID", "Downstream_Node_ID"]),
+        ("pipeline", pipeline, ["Segment_ID"]),
+        ("facility", facility, ["Facility_ID"]),
+        ("production", production, ["Well_ID"]),
+        ("welltest", welltest, ["Well_ID"]),
+        ("maintenance", maintenance, ["Asset_ID"]),
+        ("fluid", fluid, ["Source_ID"]),
+    ]
+
+    for _, df, cols in id_cols:
+        for col in cols:
+            if col in df.columns:
+                df[col] = df[col].str.upper()
+
+    return network, pipeline, facility, production, welltest, maintenance, fluid
+
+
+# =========================================================
+# 4) BUILD SEGMENT MASTER TABLE
+#    Merge Network_Topology + Pipeline_Segments
+# =========================================================
+def build_segment_master(network, pipeline):
+    segment_master = network.merge(
+        pipeline,
+        on="Segment_ID",
+        how="left",
+        suffixes=("_topo", "_pipe")
+    )
+    return segment_master
+
+
+# =========================================================
+# 5) ATTACH FACILITY INFO TO NODES
+# =========================================================
+def attach_facilities(segment_master, facility):
+    facility_up = facility.add_prefix("up_")
+    facility_down = facility.add_prefix("down_")
+
+    df = segment_master.merge(
+        facility_up,
+        left_on="Upstream_Node_ID",
+        right_on="up_Facility_ID",
+        how="left"
+    )
+
+    df = df.merge(
+        facility_down,
+        left_on="Downstream_Node_ID",
+        right_on="down_Facility_ID",
+        how="left"
+    )
+
+    return df
+
+
+# =========================================================
+# 6) MERGE LATEST WELL TEST TO DAILY PRODUCTION
+# =========================================================
+def merge_latest_welltest(production, welltest):
+    production = production.sort_values(["Well_ID", "Date"]).copy()
+    welltest = welltest.sort_values(["Well_ID", "Test_Date"]).copy()
+
+    prod_test = pd.merge_asof(
+        production,
+        welltest,
+        left_on="Date",
+        right_on="Test_Date",
+        by="Well_ID",
+        direction="backward"
+    )
+
+    return prod_test
+
+
+# =========================================================
+# 7) MERGE LATEST FLUID SAMPLE TO DAILY PRODUCTION
+# =========================================================
+def merge_latest_fluid(prod_test, fluid):
+    prod_test = prod_test.sort_values(["Well_ID", "Date"]).copy()
+    fluid = fluid.sort_values(["Source_ID", "Sample_Date"]).copy()
+
+    prod_full = pd.merge_asof(
+        prod_test,
+        fluid,
+        left_on="Date",
+        right_on="Sample_Date",
+        left_by="Well_ID",
+        right_by="Source_ID",
+        direction="backward"
+    )
+
+    return prod_full
+
+
+# =========================================================
+# 8) BUILD WELL DAILY MASTER
+#    Production + latest test + latest fluid
+# =========================================================
+def build_well_daily_master(production, welltest, fluid):
+    prod_test = merge_latest_welltest(production, welltest)
+    well_daily_master = merge_latest_fluid(prod_test, fluid)
+    return well_daily_master
+
+
+# =========================================================
+# 9) SIMPLE DIGITAL TWIN GRAPH
+# =========================================================
+def build_network_graph(segment_master):
+    G = nx.DiGraph()
+
+    for _, row in segment_master.iterrows():
+        up_node = row["Upstream_Node_ID"]
+        down_node = row["Downstream_Node_ID"]
+
+        G.add_edge(
+            up_node,
+            down_node,
+            segment_id=row["Segment_ID"],
+            length_km=row.get("Length_km", np.nan),
+            diameter_inch=row.get("Diameter_inch", np.nan),
+            roughness_mm=row.get("Roughness_mm", np.nan),
+            elevation_change_m=row.get("Elevation_Change_m", np.nan),
+            operating_pressure_psi=row.get("Operating_Pressure_psi", np.nan),
+            operating_temperature_c=row.get("Operating_Temperature_C", np.nan),
+        )
+
+    return G
+
+
+# =========================================================
+# 10) SIMPLE HYDRAULIC SURROGATE
+#     This is a simplified placeholder, not full multiphase physics
+# =========================================================
+def estimate_pressure_drop(flow_bpd, length_km, diameter_inch, roughness_mm, elevation_change_m):
+    if pd.isna(flow_bpd) or pd.isna(length_km) or pd.isna(diameter_inch):
+        return np.nan
+
+    diameter_factor = max(diameter_inch, 0.1)
+    roughness_factor = 1.0 if pd.isna(roughness_mm) else (1 + roughness_mm / 10)
+    elevation_factor = 0 if pd.isna(elevation_change_m) else elevation_change_m * 0.02
+
+    dp = (
+        0.0005 * flow_bpd * length_km * roughness_factor / diameter_factor
+        + elevation_factor
+    )
+    return max(dp, 0)
+
+
+def run_simple_digital_twin(segment_master, well_daily_master, sim_date):
+    day_prod = well_daily_master[well_daily_master["Date"] == sim_date].copy()
+
+    # source flow per well
+    source_flows = day_prod.groupby("Well_ID", as_index=False).agg({
+        "Oil_Production_bbl/d": "sum",
+        "Gas_Production_Mscf/d": "sum",
+        "Water_Production_bbl/d": "sum"
+    })
+
+    source_flows["Total_Liquid_bpd"] = (
+        source_flows["Oil_Production_bbl/d"].fillna(0) +
+        source_flows["Water_Production_bbl/d"].fillna(0)
+    )
+
+    # attach source well flow to upstream node if same naming convention
+    sim_df = segment_master.copy()
+    sim_df = sim_df.merge(
+        source_flows[["Well_ID", "Total_Liquid_bpd"]],
+        left_on="Upstream_Node_ID",
+        right_on="Well_ID",
+        how="left"
+    )
+
+    sim_df["Estimated_dP_psi"] = sim_df.apply(
+        lambda r: estimate_pressure_drop(
+            flow_bpd=r["Total_Liquid_bpd"],
+            length_km=r.get("Length_km", np.nan),
+            diameter_inch=r.get("Diameter_inch", np.nan),
+            roughness_mm=r.get("Roughness_mm", np.nan),
+            elevation_change_m=r.get("Elevation_Change_m", np.nan),
+        ),
+        axis=1
+    )
+
+    if "Operating_Pressure_psi" in sim_df.columns:
+        sim_df["Estimated_Downstream_Pressure_psi"] = (
+            sim_df["Operating_Pressure_psi"] - sim_df["Estimated_dP_psi"]
+        )
+    else:
+        sim_df["Estimated_Downstream_Pressure_psi"] = np.nan
+
+    return sim_df
+
+
+# =========================================================
+# 11) PREPARE GRAPH ML SNAPSHOT DATA
+#     For later use with PyTorch Geometric
+# =========================================================
+def build_graph_snapshot_for_date(segment_master, well_daily_master, facility, sim_date):
+    day_prod = well_daily_master[well_daily_master["Date"] == sim_date].copy()
+
+    # collect all nodes
+    nodes = pd.DataFrame({
+        "Node_ID": pd.unique(
+            pd.concat([
+                segment_master["Upstream_Node_ID"],
+                segment_master["Downstream_Node_ID"]
+            ])
+        )
+    })
+
+    # merge production as node features where Node_ID == Well_ID
+    node_df = nodes.merge(
+        day_prod.groupby("Well_ID", as_index=False).agg({
+            "Oil_Production_bbl/d": "sum",
+            "Gas_Production_Mscf/d": "sum",
+            "Water_Production_bbl/d": "sum",
+            "Choke_Size_Percent": "mean",
+            "Flowing_Tubing_Pressure_psi": "mean",
+            "Flowing_Casing_Pressure_psi": "mean",
+            "Wellhead_Temperature_C": "mean",
+            "GOR_scf/bbl": "mean",
+            "Water_Cut_Percent": "mean",
+            "Productivity_Index_bbl/d/psi": "mean",
+            "API_Gravity": "mean",
+            "Viscosity_cP": "mean"
+        }),
+        left_on="Node_ID",
+        right_on="Well_ID",
+        how="left"
+    )
+
+    # merge facility capacities as node features where Node_ID == Facility_ID
+    node_df = node_df.merge(
+        facility[[
+            "Facility_ID",
+            "Design_Capacity_Oil_bbl/d",
+            "Design_Capacity_Gas_Mscf/d",
+            "Design_Capacity_Water_bbl/d",
+            "Status"
+        ]],
+        left_on="Node_ID",
+        right_on="Facility_ID",
+        how="left"
+    )
+
+    # edge features
+    edge_df = segment_master[[
+        "Segment_ID",
+        "Upstream_Node_ID",
+        "Downstream_Node_ID",
+        "Length_km",
+        "Diameter_inch",
+        "Roughness_mm",
+        "Elevation_Change_m",
+        "Operating_Pressure_psi",
+        "Operating_Temperature_C"
+    ]].copy()
+
+    return node_df, edge_df
+
+
+# =========================================================
+# 12) PREDICTIVE MAINTENANCE FEATURE TABLE
+# =========================================================
+def build_maintenance_features(maintenance, production, welltest, fluid):
+    # simple daily operational summary per asset/well
+    prod_agg = production.groupby("Well_ID", as_index=False).agg({
+        "Oil_Production_bbl/d": ["mean", "std"],
+        "Gas_Production_Mscf/d": ["mean", "std"],
+        "Water_Production_bbl/d": ["mean", "std"],
+        "Flowing_Tubing_Pressure_psi": ["mean", "std"],
+        "Flowing_Casing_Pressure_psi": ["mean", "std"],
+        "Wellhead_Temperature_C": ["mean", "std"]
+    })
+
+    prod_agg.columns = [
+        "Well_ID",
+        "oil_mean", "oil_std",
+        "gas_mean", "gas_std",
+        "water_mean", "water_std",
+        "ftp_mean", "ftp_std",
+        "fcp_mean", "fcp_std",
+        "temp_mean", "temp_std"
+    ]
+
+    test_agg = welltest.groupby("Well_ID", as_index=False).agg({
+        "Water_Cut_Percent": "mean",
+        "GOR_scf/bbl": "mean",
+        "Productivity_Index_bbl/d/psi": "mean"
+    })
+
+    fluid_agg = fluid.groupby("Source_ID", as_index=False).agg({
+        "API_Gravity": "mean",
+        "Viscosity_cP": "mean",
+        "CO2_Percent": "mean",
+        "H2S_ppm": "mean",
+        "Water_Salinity_ppm": "mean",
+        "Water_pH": "mean",
+        "Wax_Content_Percent": "mean",
+        "Asphaltene_Content_Percent": "mean"
+    })
+
+    maint_df = maintenance.copy()
+
+    # failure label
+    maint_df["Failure_Event"] = np.where(
+        maint_df["Maintenance_Type"].str.upper().isin(["BREAKDOWN", "CORRECTIVE"]),
+        1,
+        0
+    )
+
+    maint_df = maint_df.merge(
+        prod_agg,
+        left_on="Asset_ID",
+        right_on="Well_ID",
+        how="left"
+    )
+
+    maint_df = maint_df.merge(
+        test_agg,
+        left_on="Asset_ID",
+        right_on="Well_ID",
+        how="left",
+        suffixes=("", "_test")
+    )
+
+    maint_df = maint_df.merge(
+        fluid_agg,
+        left_on="Asset_ID",
+        right_on="Source_ID",
+        how="left"
+    )
+
+    return maint_df
+
+
+# =========================================================
+# 13) SIMPLE FAILURE RISK SCORE
+#     Placeholder before real survival model
+# =========================================================
+def calculate_failure_risk(maint_features):
+    df = maint_features.copy()
+
+    # fill missing values
+    fill_cols = [
+        "water_mean", "ftp_mean", "temp_mean",
+        "Water_Cut_Percent", "CO2_Percent", "H2S_ppm",
+        "Wax_Content_Percent", "Asphaltene_Content_Percent",
+        "Downtime_Hours"
+    ]
+    for col in fill_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna(df[col].median())
+
+    df["Risk_Score"] = (
+        0.20 * df.get("water_mean", 0) / max(df.get("water_mean", pd.Series([1])).median(), 1) +
+        0.15 * df.get("ftp_mean", 0) / max(df.get("ftp_mean", pd.Series([1])).median(), 1) +
+        0.10 * df.get("temp_mean", 0) / max(df.get("temp_mean", pd.Series([1])).median(), 1) +
+        0.10 * df.get("Water_Cut_Percent", 0) / 100 +
+        0.10 * df.get("CO2_Percent", 0) / max(df.get("CO2_Percent", pd.Series([1])).median(), 1) +
+        0.10 * df.get("H2S_ppm", 0) / max(df.get("H2S_ppm", pd.Series([1])).median(), 1) +
+        0.10 * df.get("Wax_Content_Percent", 0) / max(df.get("Wax_Content_Percent", pd.Series([1])).median(), 1) +
+        0.05 * df.get("Asphaltene_Content_Percent", 0) / max(df.get("Asphaltene_Content_Percent", pd.Series([1])).median(), 1) +
+        0.10 * df.get("Downtime_Hours", 0) / max(df.get("Downtime_Hours", pd.Series([1])).median(), 1)
+    )
+
+    threshold = df["Risk_Score"].quantile(0.75)
+    df["Alert"] = np.where(df["Risk_Score"] >= threshold, "HIGH", "NORMAL")
+
+    return df
+
+
+# =========================================================
+# 14) BOTTLENECK FORECASTING
+# =========================================================
+def forecast_bottlenecks(well_daily_master, facility, watercut_increase=0.20):
+    df = well_daily_master.copy()
+
+    # future scenario: increase water production by 20%
+    df["Future_Water_bpd"] = df["Water_Production_bbl/d"].fillna(0) * (1 + watercut_increase)
+    df["Future_Oil_bpd"] = df["Oil_Production_bbl/d"].fillna(0)
+    df["Future_Gas_Mscfd"] = df["Gas_Production_Mscf/d"].fillna(0)
+
+    # simple total field load
+    total_oil = df["Future_Oil_bpd"].sum()
+    total_gas = df["Future_Gas_Mscfd"].sum()
+    total_water = df["Future_Water_bpd"].sum()
+
+    facility_df = facility.copy()
+
+    facility_df["Oil_Utilization"] = total_oil / facility_df["Design_Capacity_Oil_bbl/d"]
+    facility_df["Gas_Utilization"] = total_gas / facility_df["Design_Capacity_Gas_Mscf/d"]
+    facility_df["Water_Utilization"] = total_water / facility_df["Design_Capacity_Water_bbl/d"]
+
+    facility_df["Max_Utilization"] = facility_df[
+        ["Oil_Utilization", "Gas_Utilization", "Water_Utilization"]
+    ].max(axis=1)
+
+    facility_df["Bottleneck_Flag"] = np.where(
+        facility_df["Max_Utilization"] > 0.95, "CRITICAL",
+        np.where(facility_df["Max_Utilization"] > 0.85, "WARNING", "NORMAL")
+    )
+
+    return facility_df.sort_values("Max_Utilization", ascending=False)
+
+
+# =========================================================
+# 15) SIMPLE OPTIMIZATION IDEA
+#     Maximize oil by scanning choke multiplier
+# =========================================================
+def simple_optimization(production):
+    df = production.copy()
+
+    results = []
+
+    for choke_factor in [0.90, 0.95, 1.00, 1.05, 1.10]:
+        temp = df.copy()
+
+        temp["Optimized_Choke"] = temp["Choke_Size_Percent"] * choke_factor
+
+        # very simple surrogate:
+        # assume oil improves slightly with choke until a limit
+        temp["Predicted_Oil_bpd"] = (
+            temp["Oil_Production_bbl/d"] * (1 + 0.02 * (choke_factor - 1.0) / 0.05)
+        )
+
+        total_oil = temp["Predicted_Oil_bpd"].sum()
+
+        results.append({
+            "choke_factor": choke_factor,
+            "total_predicted_oil_bpd": total_oil
+        })
+
+    results_df = pd.DataFrame(results)
+    best = results_df.loc[results_df["total_predicted_oil_bpd"].idxmax()]
+
+    return results_df, best
+
+
+# =========================================================
+# 16) MAIN WORKFLOW
+# =========================================================
+def main():
+    # load
+    network, pipeline, facility, production, welltest, maintenance, fluid = load_data()
+
+    # clean
+    network, pipeline, facility, production, welltest, maintenance, fluid = clean_data(
+        network, pipeline, facility, production, welltest, maintenance, fluid
+    )
+
+    # master tables
+    segment_master = build_segment_master(network, pipeline)
+    segment_master = attach_facilities(segment_master, facility)
+
+    well_daily_master = build_well_daily_master(production, welltest, fluid)
+
+    # graph
+    G = build_network_graph(segment_master)
+
+    print("=" * 60)
+    print("GRAPH SUMMARY")
+    print("=" * 60)
+    print("Nodes:", G.number_of_nodes())
+    print("Edges:", G.number_of_edges())
+
+    # digital twin for one sample date
+    sim_date = well_daily_master["Date"].dropna().min()
+
+    twin_result = run_simple_digital_twin(segment_master, well_daily_master, sim_date)
+
+    print("\n" + "=" * 60)
+    print("DIGITAL TWIN SAMPLE")
+    print("=" * 60)
+    print(twin_result[[
+        "Segment_ID", "Upstream_Node_ID", "Downstream_Node_ID",
+        "Estimated_dP_psi", "Estimated_Downstream_Pressure_psi"
+    ]].head())
+
+    # graph ML snapshot
+    node_df, edge_df = build_graph_snapshot_for_date(
+        segment_master, well_daily_master, facility, sim_date
+    )
+
+    print("\n" + "=" * 60)
+    print("GRAPH ML SNAPSHOT")
+    print("=" * 60)
+    print("Node features shape:", node_df.shape)
+    print("Edge features shape:", edge_df.shape)
+
+    # predictive maintenance
+    maint_features = build_maintenance_features(maintenance, production, welltest, fluid)
+    maint_risk = calculate_failure_risk(maint_features)
+
+    print("\n" + "=" * 60)
+    print("PREDICTIVE MAINTENANCE SAMPLE")
+    print("=" * 60)
+    print(maint_risk[[
+        "Maintenance_ID", "Asset_ID", "Maintenance_Type",
+        "Failure_Event", "Risk_Score", "Alert"
+    ]].head())
+
+    # bottleneck forecasting
+    bottlenecks = forecast_bottlenecks(well_daily_master, facility, watercut_increase=0.20)
+
+    print("\n" + "=" * 60)
+    print("BOTTLENECK FORECAST")
+    print("=" * 60)
+    print(bottlenecks[[
+        "Facility_ID", "Facility_Name",
+        "Oil_Utilization", "Gas_Utilization", "Water_Utilization",
+        "Max_Utilization", "Bottleneck_Flag"
+    ]].head())
+
+    # optimization
+    opt_results, best = simple_optimization(production)
+
+    print("\n" + "=" * 60)
+    print("OPTIMIZATION RESULTS")
+    print("=" * 60)
+    print(opt_results)
+    print("\nBest setting:")
+    print(best)
+
+
+if __name__ == "__main__":
+    main()

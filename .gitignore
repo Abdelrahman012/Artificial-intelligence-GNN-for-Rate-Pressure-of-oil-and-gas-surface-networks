@@ -1,0 +1,68 @@
+Data/
+# Excel Files
+*.xlsx
+*.xls
+*.xlsm
+# CSV Files
+*.csv
+# Parquet Files
+*.parquet
+
+# Feather Files
+*.feather
+
+# HDF5 Files
+*.h5
+*.hdf5
+
+# Pickle Files
+*.pkl
+*.pickle
+
+# Numpy Files
+*.npy
+*.npz
+
+# Database Files
+*.db
+*.sqlite
+*.sqlite3
+
+# Model Checkpoints
+models/
+checkpoints/
+weights/
+
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Logs
+logs/
+*.log
+
+# Temporary Files
+temp/
+tmp/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Python Cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual Environments
+venv/
+.venv/
+env/
+
+# IDE Files
+.vscode/
+.idea/
+
+# OS Files
+.DS_Store
+Thumbs.db
